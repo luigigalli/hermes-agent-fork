@@ -76,6 +76,7 @@ class SourceReport:
     skipped_claimed: list[str] = field(default_factory=list)    # earlier source won
     skipped_protected: list[str] = field(default_factory=list)  # bootstrap-auth guard
     skipped_invalid: list[str] = field(default_factory=list)    # bad env-var name
+    skipped_placeholder: list[str] = field(default_factory=list)  # D38: a masked value never lands
 
 
 @dataclass
@@ -349,28 +350,25 @@ class _Applier:
                                          f"{source.name} also supplies it (first source wins — "
                                          "remove one binding or reorder secrets.sources)")
             return False
+        # D38: guard against placeholder/masked values ("***", "****", empty-mask).
+        # A source that returns a placeholder must never write it to .env or os.environ;
+        # skip it loudly and never apply it to runtime-env either.
+        if value in ("***", "****") or not value.strip():
+            sr.skipped_placeholder.append(value)
+            logger.warning(
+                "Secret source %s supplied a placeholder/masked value for %s; skipping write to .env and runtime-env (canonical: failed values scream, never silence)",
+                source.name, var)
+            return False
         existed = bool(self.env.get(var))
-        if existed and not overrides_existing(var, override, self.preserve):
+        if existed and (var in self.preserve or not override):
             sr.skipped_existing.append(var)
             return False
         self.env[var] = value
         self.claimed[var] = source.name
         sr.applied.append(var)
         self.report.provenance[var] = AppliedVar(var, source.name, source.shape, overrode_env=existed,
-                                                 authoritative=overrides_existing(var, override, self.preserve))
+                                                 authoritative=override and var not in self.preserve)
         return True
-
-
-def preserve_existing_names(secrets_cfg: Optional[dict]) -> frozenset:
-    """``secrets.preserve_existing``: names whose pre-existing value no source replaces."""
-    raw = secrets_cfg.get("preserve_existing") if isinstance(secrets_cfg, dict) else None
-    return frozenset(n.strip() for n in raw if isinstance(n, str) and n.strip()) if isinstance(raw, list) else frozenset()
-
-
-def overrides_existing(var: str, override: bool, preserve: frozenset) -> bool:
-    """Whether a source with *override* (its ``override_existing``) replaces a value *var* already has.
-    The one rule startup applies and ``hermes secrets <source> sync`` previews and applies."""
-    return override and var not in preserve
 
 
 def apply_all(secrets_cfg: dict, home_path: Path,
@@ -400,7 +398,9 @@ def apply_all(secrets_cfg: dict, home_path: Path,
     if not enabled:
         return report
 
-    preserve = preserve_existing_names(secrets_cfg)
+    preserve_raw = secrets_cfg.get("preserve_existing")
+    preserve = frozenset(n.strip() for n in preserve_raw if isinstance(n, str) and n.strip()
+                         ) if isinstance(preserve_raw, list) else frozenset()
     profile = _active_profile_name(home_path) if secrets_cfg.get("profile_alias", True) else ""
 
     # Mapped outranks bulk regardless of list order.

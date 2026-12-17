@@ -9,10 +9,8 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 
 from gateway.session_controls import AuthorityConnection
-from persistence_assembly import open_persistence, profile_scope
-from tests.fixtures.storage_seed import seed_messages, seed_session
+from hermes_state import SessionDB
 from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, rpc, websocket
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 def test_group_management_on_ordinary_authenticated_socket(tmp_path):
@@ -74,10 +72,10 @@ def test_profile_discovery_and_group_controls_enforce_actor_scope(tmp_path, monk
     monkeypatch.setenv('HOME', str(tmp_path / 'user'))
     (home / 'config.yaml').write_text('model:\n  default: fixture-model\n  provider: custom\n')
     (home / 'profile.yaml').write_text('display_name: Fixture\nui_meta:\n  hermes-bots:\n    color: blue\n')
-    with open_persistence(profile_scope(home=home)) as db:
-        seed_session(db, 'private', 'cli', user_id='another', title='Bot Chat')
-        authority = SimpleNamespace(profile_id=str(home), instance_id='owner', db=db, events={}, sessions={},
-                                    persistence=storage_handle(home))
+    with SessionDB(home / 'state.db') as db:
+        db.create_session('private', source='cli', user_id='another')
+        db.set_session_title('private', 'Bot Chat')
+        authority = SimpleNamespace(profile_id=str(home), instance_id='owner', db=db, events={}, sessions={})
 
         async def probe():
             async def call(method, params=None, **identity):
@@ -97,12 +95,14 @@ def test_profile_discovery_and_group_controls_enforce_actor_scope(tmp_path, monk
             assert row['ui_meta']['hermes-bots']['color'] == 'blue'
             assert row['canonical_session'] is None
             assert row['last_session'] is None
-            assert db.sessions.get('private').title == 'Bot Chat'
-            db.sessions.set_title('private', 'Other Bot Chat')
+            assert db.get_session('private')['title'] == 'Bot Chat'
+            db.set_session_title('private', 'Other Bot Chat')
             from gateway.session_identity import authenticated_subject
-            seed_session(db, 'mine', 'gui', user_id=authenticated_subject({'user_id': 'reader'}), chat_id='local-mine',
-                         title='Bot Chat', hidden=True)
-            seed_messages(db, 'mine', {'role': 'user', 'content': 'owned preview'})
+            db.create_session('mine', source='gui',
+                              user_id=authenticated_subject({'user_id': 'reader'}), chat_id='local-mine')
+            db.set_session_title('mine', 'Bot Chat')
+            db.set_session_hidden('mine', True)
+            db.append_message('mine', 'user', 'owned preview')
             own = (await call('profiles.list', capabilities=['session:read']))['result']['profiles'][0]
             assert own['canonical_session']['id'] == 'mine'
             assert own['canonical_session']['preview'] == 'owned preview'
@@ -118,19 +118,19 @@ def test_groups_list_pages_the_actor_visible_rooms(tmp_path):
     before the authorization filter (which returned empty/short pages ahead of visible rooms)."""
     from gateway import hosted_rooms as rooms
     from gateway.session_group_controls import _group
-    from persistence.core.errors import AuthorityRefusal
+    from hermes_state_runtime import RuntimeStoreError
     db_path = tmp_path / 'state.db'
-    with open_persistence(profile_scope(home=tmp_path)) as db:
+    with SessionDB(db_path) as db:
         for index, name in enumerate(['f1', 'f2', 'm1', 'f3', 'm2', 'm3']):
-            rooms.create_room(db, placement='profile', room_id=name, name=name, members=[], authority_gateway_id='gw',
+            rooms.create_room(db_path, room_id=name, name=name, members=[], authority_gateway_id='gw',
                               now=1000.0 - index)  # list order = updated_at DESC = this order
 
         def authorize_room(subject, room_id):
             if not room_id.startswith('m'):
-                raise AuthorityRefusal('permission_denied')
-        service = SimpleNamespace(db_path=db_path, store=db, placement='profile', authorize_room=authorize_room,
+                raise RuntimeStoreError('permission_denied')
+        service = SimpleNamespace(db_path=db_path, authorize_room=authorize_room,
                                   runtime=SimpleNamespace(status=lambda: {'running': True}))
-        authority = SimpleNamespace(db=db, hosted_room_service=service, persistence=storage_handle(tmp_path))
+        authority = SimpleNamespace(db=db, hosted_room_service=service)
         actor = SimpleNamespace(subject='me')
         pages, params = [], {'limit': 2}
         while True:
@@ -156,12 +156,13 @@ def test_profiles_list_names_every_profile_on_disk_and_its_install(tmp_path, mon
     monkeypatch.setenv('HERMES_HOME', str(home))
     monkeypatch.setenv('HOME', str(tmp_path / 'user'))
     (home / 'config.yaml').write_text('model:\n  default: fixture-model\n')
-    with open_persistence(profile_scope(home=home)) as db:
-        seed_session(db, 'theirs', 'cli', user_id='another')
-        with open_persistence(profile_scope(home=home / 'profiles' / 'writer')) as writer_db:
-            seed_session(writer_db, 'writer-chat', 'gui', user_id='another', title='Bot Chat')
-        authority = SimpleNamespace(profile_id=str(home), instance_id='owner', db=db, events={}, sessions={},
-                                    persistence=storage_handle(home))
+    with SessionDB(home / 'state.db') as db:
+        db.create_session('theirs', source='cli', user_id='another')
+        writer_db = SessionDB(home / 'profiles' / 'writer' / 'state.db')
+        writer_db.create_session('writer-chat', source='gui', user_id='another')
+        writer_db.set_session_title('writer-chat', 'Bot Chat')
+        writer_db.close()
+        authority = SimpleNamespace(profile_id=str(home), instance_id='owner', db=db, events={}, sessions={})
 
         async def probe():
             connection = AuthorityConnection(authority, object(), {'user_id': 'reader'})
@@ -223,9 +224,8 @@ def _roster_home(tmp_path, monkeypatch):
 
 
 def _list_profiles(home):
-    with open_persistence(profile_scope(home=home)) as db:
-        authority = SimpleNamespace(profile_id=str(home), instance_id='owner', db=db, events={}, sessions={},
-                                    persistence=storage_handle(home))
+    with SessionDB(home / 'state.db') as db:
+        authority = SimpleNamespace(profile_id=str(home), instance_id='owner', db=db, events={}, sessions={})
 
         async def probe():
             connection = AuthorityConnection(authority, object(), {'user_id': 'reader'})
@@ -329,3 +329,49 @@ def test_profiles_list_cache_sees_changes_inside_one_mtime_tick(tmp_path, monkey
     assert g._discovered_profile_meta('writer', meta) == {'display_name': 'BBBB'}
     meta.unlink()
     assert g._discovered_profile_meta('writer', meta) == {}
+
+
+
+def test_groups_update_members_writes_and_replays_the_roster(tmp_path, monkeypatch):
+    from gateway import hosted_rooms as rooms
+    from gateway.session_group_controls import _group
+    from hermes_state_runtime import RuntimeStoreError
+
+    home = tmp_path / 'state'
+    helper = home / 'profiles' / 'helper'
+    helper.mkdir(parents=True)
+    (helper / 'config.yaml').write_text('model:\n  default: m\n')
+    (home / 'profile.yaml').write_text('display_name: Fixture\n')
+    monkeypatch.setenv('HERMES_HOME', str(home))
+    monkeypatch.setenv('HOME', str(tmp_path / 'user'))
+    (home / 'config.yaml').write_text(json.dumps(
+        {'hosted_rooms': {'profiles': {'helper': str(helper.resolve())}}}))
+    db_path = home / 'state.db'
+    default = {'member_id': 'default', 'profile': 'default', 'handle': 'default'}
+    other = {'member_id': 'ghost', 'profile': 'ghost', 'handle': 'ghost'}
+    with SessionDB(db_path) as db:
+        gateway_id = rooms.local_authority_gateway_id()
+        rooms.create_room(
+            db_path, room_id='room-1', name='Room', members=[default, {'member_id': 'helper', 'profile': 'helper', 'handle': 'helper'}],
+            authority_gateway_id=gateway_id, now=10)
+        authority = SimpleNamespace(profile_id=str(home), instance_id='owner', db=db, events={}, sessions={})
+
+        updated = _group(authority, SimpleNamespace(subject='me'), 'groups.update_members', {
+            'room_id': 'room-1', 'event_id': 'update-1',
+            'members': [default, {'member_id': 'writer', 'profile': 'helper', 'handle': 'helper'}]})
+        members = updated['room']['members']
+        assert [m['member_id'] for m in members] == ['default', 'writer']
+        assert updated['room']['latest_seq'] == updated['room']['event']['seq']
+        log = _group(authority, SimpleNamespace(subject='me'), 'groups.log', {'room_id': 'room-1'})
+        assert log['events'][-1]['kind'] == 'room.members_updated'
+        replay = _group(authority, SimpleNamespace(subject='me'), 'groups.update_members', {
+            'room_id': 'room-1', 'event_id': 'update-1',
+            'members': [default, {'member_id': 'writer', 'profile': 'helper', 'handle': 'helper'}]})
+        assert replay['room']['idempotent'] is True
+
+        # A profile this gateway cannot seat is refused by the driver's own roster rule.
+        with pytest.raises(RuntimeStoreError):
+            _group(authority, SimpleNamespace(subject='me'), 'groups.update_members', {
+                'room_id': 'room-1', 'event_id': 'update-2',
+                'members': [default, {'member_id': 'writer', 'profile': 'helper', 'handle': 'helper'},
+                            other]})

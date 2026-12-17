@@ -24,10 +24,13 @@ from gateway import hosted_rooms_common as common
 from gateway.hosted_room_context import scheduled_post_kind, validate_context
 from gateway.hosted_room_task_input import validate_task_input
 from gateway.hosted_rooms_common import compact_json
-from persistence.gateway.hosted_rooms import HostedTaskIdentity
 
 
-MAX_DISCUSSION_MEMBERS = 6
+# Fork plenary canon (faaacbbcd5, "discussion roster cap 16 — fork fleet plenary canon"): 16 seats
+# sit together in one discussion, and every seat's turn_id already carries a two-digit position
+# (3cbfaa0fd4). Luigi's order of 19/11/2026 restores the canon on this line for the webinar
+# "CHATTING BY THE HEAT SINK #2"; a re-land (4162ecf11f) had carried the pre-canon 6 back.
+MAX_DISCUSSION_MEMBERS = 16
 MIN_DISCUSSION_MEMBERS = 2
 MAX_DISCUSSION_ROUNDS = 3
 MAX_DISCUSSION_MESSAGES = 10
@@ -51,9 +54,13 @@ _MEMBER_CONTROL_FRAME_RE = re.compile(
     re.IGNORECASE,
 )
 _MEMBER_CONTROL_FRAME_RELABEL = "[member-quoted "
+# Luigi 04/11 (incidente CHATTING BY THE HEAT SINK #1, 2-4 nov 2026): la plenaria a 16
+# (canone Luigi 31/10 sopra) genera position a due cifre che la coordinata upstream
+# (max 6 membri) rifiutava al restart bloccando la stanza ('turn_id is not a Discussion
+# coordinate'). Il dominio segue il canone: 0 oppure 1-99, senza zero iniziale.
 _TURN_ID_RE = re.compile(
     r"^d(?P<source>[1-9][0-9]*)\.r(?P<round>0|[1-9][0-9]*)\."
-    r"p(?P<position>[0-5])\.s(?P<seen>[1-9][0-9]*)\."
+    r"p(?P<position>0|[1-9][0-9]*)\.s(?P<seen>[1-9][0-9]*)\."
     r"m(?P<member>[0-9a-f]{24})$")
 
 
@@ -133,7 +140,7 @@ class DiscussionRoom:
 @dataclass(frozen=True)
 class DiscussionTaskPlan:
     """One deterministic member turn compatible with the driver schema."""
-    identity: HostedTaskIdentity
+    identity: driver.TaskIdentity
     payload: Mapping[str, Any]
     discussion_event_id: str
     member: DiscussionMember
@@ -218,7 +225,7 @@ def _member_actor(member: DiscussionMember, *, display_name: bool = True) -> dic
 
 
 def _all_failure_reasons() -> frozenset[str]:
-    from bots.failure_reasons import ALL_REASONS
+    from tools.bot_failure_reasons import ALL_REASONS
     return ALL_REASONS
 
 
@@ -296,7 +303,7 @@ def _validate_member(raw: Any, index: int, known_profiles: set[str]) -> Discussi
 
 
 def validate_roster(value: Any, *, local_profiles: Iterable[str]) -> tuple[DiscussionMember, ...]:
-    """Validate a frozen 2-6 member roster of profiles on this gateway."""
+    """Validate a frozen 2-16 member roster of profiles on this gateway."""
     if not isinstance(value, list):
         raise DiscussionValidationError("members must be a list")
     if not MIN_DISCUSSION_MEMBERS <= len(value) <= MAX_DISCUSSION_MEMBERS:
@@ -547,9 +554,7 @@ def _derive_member_watermarks(events: Sequence[_ValidatedEvent]) -> dict[tuple[s
                 raise DiscussionValidationError("turn.settled references no matching member message")
             discussion_seq = next((candidate.seq for candidate in events
                                    if candidate.event_id == event.payload["discussion_event_id"]), None)
-            if discussion_seq is None:
-                raise DiscussionValidationError("turn.settled references no matching user discussion")
-            if watermark >= discussion_seq:
+            if discussion_seq is None or watermark >= discussion_seq:
                 watermark = max(watermark, message.seq)
         watermarks[key] = max(watermarks.get(key, 0), watermark)
     return watermarks
@@ -673,7 +678,7 @@ def _make_task_plan(
         **({"input_context": input_context} if input_context is not None else {}),
         **({"attachments": attachments} if attachments else {}),
         **({"lead_routing": True} if lead_routing else {})})
-    identity = HostedTaskIdentity(
+    identity = driver.TaskIdentity(
         room_id=room.room_id, task_id=f"dtask:{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:48]}",
         thread_id=str(discussion_event.payload["thread_id"]), turn_id=turn_id)
     payload = {
@@ -898,7 +903,7 @@ def reconstruct_task_plan(
     room = validate_room(room_value, local_profiles=local_profiles)
     validated = _validated_events(events, room=room)
     identity, payload = task.get("identity"), task.get("payload")
-    if not isinstance(identity, HostedTaskIdentity) or not isinstance(payload, Mapping):
+    if not isinstance(identity, driver.TaskIdentity) or not isinstance(payload, Mapping):
         raise DiscussionReconstructionError("driver task has no valid identity or payload")
     fields = frozenset(payload)
     if not driver._TASK_PAYLOAD_REQUIRED_FIELDS <= fields <= (
@@ -988,7 +993,7 @@ def _settled_effects(
 
 def _failed_effects(result: Any, **_: Any) -> Effects:
     error_text = _terminal_text(result, field="error", fallback="member turn failed")
-    from bots.failure_reasons import classify_agent_error
+    from tools.bot_failure_reasons import classify_agent_error
     supplied_reason = (
         str(result.get("reason_code") or result.get("reason") or "").strip() if isinstance(result, Mapping) else "")
     reason_code = supplied_reason if supplied_reason in _all_failure_reasons() else classify_agent_error(error_text)

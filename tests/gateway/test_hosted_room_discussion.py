@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 import pytest
 
 from gateway import hosted_room_discussion as discussion
 from gateway import hosted_room_driver as driver
 from gateway import hosted_rooms
-from persistence.gateway.hosted_rooms import EventConflictError, HostedTaskIdentity
-from persistence_assembly import Persistence, open_persistence, profile_scope
 
 
 ROOM_ID = "room-1"
@@ -26,21 +25,15 @@ MEMBERS = [
     for profile in LOCAL_PROFILES[:3]
 ]
 
-
-@pytest.fixture(name="store")
-def store_fixture(tmp_path):
-    """A store handle on the test home, closed at teardown."""
-    handle = open_persistence(profile_scope(home=tmp_path))
-    yield handle
-    handle.close()
+# The full plenary roster the fork canon seats together (MAX_DISCUSSION_MEMBERS).
+PLENARY_PROFILES = tuple(f"seat-{index}" for index in range(discussion.MAX_DISCUSSION_MEMBERS))
 
 
 @pytest.fixture
-def room_db(store: Persistence) -> tuple[Persistence, dict]:
-    db = store
+def room_db(tmp_path: Path) -> tuple[Path, dict]:
+    db = tmp_path / "state.db"
     room = hosted_rooms.create_room(
         db,
-        placement="profile",
         room_id=ROOM_ID,
         name="Release",
         members=MEMBERS,
@@ -50,10 +43,31 @@ def room_db(store: Persistence) -> tuple[Persistence, dict]:
     return db, room
 
 
-def _events(db: Persistence) -> list[dict]:
+@pytest.fixture
+def plenary_room_db(tmp_path: Path) -> tuple[Path, dict]:
+    db = tmp_path / "state.db"
+    room = hosted_rooms.create_room(
+        db,
+        room_id=ROOM_ID,
+        name="Plenary",
+        members=[
+            {
+                "member_id": f"member-{profile}",
+                "profile": profile,
+                "handle": profile,
+                "display_name": profile.title(),
+            }
+            for profile in PLENARY_PROFILES
+        ],
+        authority_gateway_id=GATEWAY_ID,
+        now=1,
+    )
+    return db, room
+
+
+def _events(db: Path) -> list[dict]:
     return hosted_rooms.read_events(
         db,
-        placement="profile",
         room_id=ROOM_ID,
         since_seq=0,
         limit=hosted_rooms.MAX_LOG_LIMIT,
@@ -61,7 +75,7 @@ def _events(db: Persistence) -> list[dict]:
 
 
 def _append_user(
-    db: Persistence,
+    db: Path,
     *,
     event_id: str,
     text: str,
@@ -69,7 +83,6 @@ def _append_user(
 ) -> dict:
     return hosted_rooms.append_event(
         db,
-        placement="profile",
         room_id=ROOM_ID,
         event_id=event_id,
         kind="message.user",
@@ -82,13 +95,12 @@ def _append_user(
 
 
 def _append_publication(
-    db: Persistence,
+    db: Path,
     plan: discussion.PublicationPlan,
 ) -> list[dict]:
     return [
         hosted_rooms.append_event(
             db,
-            placement="profile",
             **event.append_kwargs(ROOM_ID),
             now=time.time(),
         )
@@ -97,7 +109,7 @@ def _append_publication(
 
 
 def _append_activity(
-    db: Persistence,
+    db: Path,
     *,
     event_id: str,
     discussion_event_id: str,
@@ -105,7 +117,6 @@ def _append_activity(
 ) -> dict:
     return hosted_rooms.append_event(
         db,
-        placement="profile",
         room_id=ROOM_ID,
         event_id=event_id,
         kind="room.activity",
@@ -121,11 +132,11 @@ def _append_activity(
     )
 
 
-def _next_task(room: dict, db: Persistence) -> discussion.DiscussionTaskPlan:
+def _next_task(room: dict, db: Path, *, local_profiles=LOCAL_PROFILES) -> discussion.DiscussionTaskPlan:
     decision = discussion.plan_next_task(
         room,
         _events(db),
-        local_profiles=LOCAL_PROFILES,
+        local_profiles=local_profiles,
     )
     assert decision.status == "task", decision
     assert decision.task is not None
@@ -134,7 +145,7 @@ def _next_task(room: dict, db: Persistence) -> discussion.DiscussionTaskPlan:
 
 def _settle_next(
     room: dict,
-    db: Persistence,
+    db: Path,
     *,
     text: str,
 ) -> discussion.DiscussionTaskPlan:
@@ -212,7 +223,6 @@ def test_room_stop_fences_old_work_but_allows_a_later_message(room_db):
     _append_user(db, event_id="user-1", text="First", thread_id="thread-1")
     stop = hosted_rooms.request_room_stop(
         db,
-        placement="profile",
         room_id=ROOM_ID,
         cancel_id="user-stop-1",
         expected_gateway_id=str(room["authority_gateway_id"]),
@@ -232,7 +242,7 @@ def test_room_stop_fences_old_work_but_allows_a_later_message(room_db):
 
 
 def test_deterministic_task_fits_existing_driver_and_reconstructs_after_restart(
-    room_db: tuple[Persistence, dict], store,
+    room_db: tuple[Path, dict],
 ):
     db, room = room_db
     user = _append_user(db, event_id="user-1", text="Check the release.")
@@ -255,12 +265,12 @@ def test_deterministic_task_fits_existing_driver_and_reconstructs_after_restart(
     }
 
     admitted = driver.admit_task(
-        store,
-        first.identity, placement="profile",
+        db,
+        first.identity,
         payload=first.payload,
         clock=time.time,
     )
-    stored = driver.get_task(store, first.identity, placement="profile")
+    stored = driver.get_task(db, first.identity)
     reconstructed = discussion.reconstruct_task_plan(
         room,
         _events(db),
@@ -275,7 +285,7 @@ def test_deterministic_task_fits_existing_driver_and_reconstructs_after_restart(
         discussion.reconstruct_task_plan(
             room,
             reopened_events,
-            driver.get_task(store, first.identity, placement="profile"),
+            driver.get_task(db, first.identity),
             local_profiles=LOCAL_PROFILES,
         )
         == first
@@ -293,7 +303,7 @@ def test_deterministic_task_fits_existing_driver_and_reconstructs_after_restart(
     ],
 )
 def test_mentions_select_handles_or_everyone(
-    room_db: tuple[Persistence, dict],
+    room_db: tuple[Path, dict],
     text: str,
     expected_profile: str,
 ):
@@ -304,7 +314,7 @@ def test_mentions_select_handles_or_everyone(
 
 
 def test_member_mention_joins_the_next_round_not_the_current_round(
-    room_db: tuple[Persistence, dict],
+    room_db: tuple[Path, dict],
 ):
     db, room = room_db
     _append_user(db, event_id="user-1", text="@research lead this")
@@ -321,7 +331,7 @@ def test_member_mention_joins_the_next_round_not_the_current_round(
 
 
 def test_member_control_frames_are_relabelled_before_the_next_prompt(
-    room_db: tuple[Persistence, dict],
+    room_db: tuple[Path, dict],
 ):
     """#111564: a member reply that reproduces a Hermes control frame (mid-turn steer marker, compaction
     handoff, runtime/system notes) must not reach a peer's role=user prompt in its exact trusted shape.
@@ -365,7 +375,7 @@ def test_member_control_frames_are_relabelled_before_the_next_prompt(
 
 
 def test_plain_member_reply_does_not_wake_another_bot_round(
-    room_db: tuple[Persistence, dict],
+    room_db: tuple[Path, dict],
 ):
     db, room = room_db
     _append_user(db, event_id="user-1", text="@research answer the user")
@@ -391,7 +401,7 @@ def test_real_text_is_not_a_pass():
 
 
 def test_full_pass_round_settles_without_member_messages(
-    room_db: tuple[Persistence, dict],
+    room_db: tuple[Path, dict],
 ):
     db, room = room_db
     _append_user(db, event_id="user-1", text="Any concerns?")
@@ -410,7 +420,7 @@ def test_full_pass_round_settles_without_member_messages(
 
 
 def test_failed_members_advance_the_round_as_silence(
-    room_db: tuple[Persistence, dict],
+    room_db: tuple[Path, dict],
 ):
     db, room = room_db
     _append_user(db, event_id="user-1", text="Any concerns?")
@@ -441,7 +451,7 @@ def test_failed_members_advance_the_round_as_silence(
 
 
 def test_failed_publication_preserves_a_typed_actionable_reason(
-    room_db: tuple[Persistence, dict],
+    room_db: tuple[Path, dict],
 ):
     db, room = room_db
     _append_user(db, event_id="user-1", text="Please continue.")
@@ -458,7 +468,7 @@ def test_failed_publication_preserves_a_typed_actionable_reason(
 
 
 def test_failed_publication_rejects_an_untrusted_reason_code(
-    room_db: tuple[Persistence, dict],
+    room_db: tuple[Path, dict],
 ):
     db, room = room_db
     _append_user(db, event_id="user-1", text="Please continue.")
@@ -475,7 +485,7 @@ def test_failed_publication_rejects_an_untrusted_reason_code(
 
 
 def test_publication_is_idempotent_and_changed_result_conflicts(
-    room_db: tuple[Persistence, dict],
+    room_db: tuple[Path, dict],
 ):
     db, room = room_db
     _append_user(db, event_id="user-1", text="Report.")
@@ -502,12 +512,12 @@ def test_publication_is_idempotent_and_changed_result_conflicts(
         result={"text": "Different."},
         local_profiles=LOCAL_PROFILES,
     )
-    with pytest.raises(EventConflictError):
+    with pytest.raises(hosted_rooms.EventConflictError):
         _append_publication(db, changed)
 
 
 def test_partial_publication_replays_same_effects_before_policy_advances(
-    room_db: tuple[Persistence, dict],
+    room_db: tuple[Path, dict],
 ):
     db, room = room_db
     _append_user(db, event_id="user-1", text="Report.")
@@ -524,7 +534,6 @@ def test_partial_publication_replays_same_effects_before_policy_advances(
     message_effect = publication.events[0]
     hosted_rooms.append_event(
         db,
-        placement="profile",
         **message_effect.append_kwargs(ROOM_ID),
         now=time.time(),
     )
@@ -543,7 +552,7 @@ def test_partial_publication_replays_same_effects_before_policy_advances(
 
 
 def test_watermark_excludes_a_members_old_input_and_own_reply(
-    room_db: tuple[Persistence, dict],
+    room_db: tuple[Path, dict],
 ):
     db, room = room_db
     _append_user(db, event_id="user-1", text="Old request.")
@@ -570,7 +579,7 @@ def test_watermark_excludes_a_members_old_input_and_own_reply(
 
 
 def test_newer_same_thread_user_event_cancels_a_late_result(
-    room_db: tuple[Persistence, dict],
+    room_db: tuple[Path, dict],
 ):
     db, room = room_db
     _append_user(db, event_id="user-1", text="First request.")
@@ -596,7 +605,7 @@ def test_newer_same_thread_user_event_cancels_a_late_result(
 
 
 def test_cross_thread_newer_user_does_not_discard_completed_old_reply(
-    room_db: tuple[Persistence, dict],
+    room_db: tuple[Path, dict],
 ):
     db, room = room_db
     _append_user(db, event_id="user-1", text="First request.", thread_id="thread-1")
@@ -618,7 +627,7 @@ def test_cross_thread_newer_user_does_not_discard_completed_old_reply(
 
 
 def test_oversized_member_reply_is_truncated_and_next_turn_stays_serviceable(
-    room_db: tuple[Persistence, dict],
+    room_db: tuple[Path, dict],
 ):
     db, room = room_db
     _append_user(
@@ -647,7 +656,7 @@ def test_oversized_member_reply_is_truncated_and_next_turn_stays_serviceable(
     assert "Earlier content omitted" in followup.payload["prompt"]
 
 
-def test_three_round_bound(room_db: tuple[Persistence, dict]):
+def test_three_round_bound(room_db: tuple[Path, dict]):
     db, room = room_db
     room["members"] = MEMBERS[:2]
     _append_user(db, event_id="user-1", text="Discuss.")
@@ -674,8 +683,8 @@ def test_three_round_bound(room_db: tuple[Persistence, dict]):
     assert decision.reason == "max_rounds"
 
 
-def test_ten_message_bound(store):
-    db = store
+def test_ten_message_bound(tmp_path: Path):
+    db = tmp_path / "state.db"
     members = [
         {
             "member_id": f"member-{profile}",
@@ -686,7 +695,6 @@ def test_ten_message_bound(store):
     ]
     room = hosted_rooms.create_room(
         db,
-        placement="profile",
         room_id=ROOM_ID,
         name="Large",
         members=members,
@@ -708,7 +716,7 @@ def test_ten_message_bound(store):
 
 
 def test_prompt_delta_is_bounded_to_max_delta_lines(
-    room_db: tuple[Persistence, dict],
+    room_db: tuple[Path, dict],
 ):
     db, room = room_db
     for index in range(30):
@@ -738,8 +746,16 @@ def test_incomplete_attachment_metadata_is_rejected():
 @pytest.mark.parametrize(
     ("members", "match"),
     [
-        (MEMBERS[:1], "between 2 and 6"),
-        (MEMBERS + MEMBERS + MEMBERS[:1], "between 2 and 6"),
+        (MEMBERS[:1], "between 2 and 16"),
+        (
+            # The seat above the fork plenary canon (16 in, 17 rejected): 16 seat the full canon,
+            # seat 17 trips the size rule, not a member rule.
+            [
+                {"member_id": f"member-{profile}", "profile": profile, "handle": profile, "display_name": profile.title()}
+                for profile in PLENARY_PROFILES
+            ] + MEMBERS[:1],
+            "between 2 and 16",
+        ),
         (
             [MEMBERS[0], {**MEMBERS[1], "profile": "research"}],
             "profiles must be unique",
@@ -775,7 +791,7 @@ def test_user_payload_is_exact_and_text_only(payload: dict):
 
 
 def test_malformed_log_and_task_reconstruction_fail_closed(
-    room_db: tuple[Persistence, dict],
+    room_db: tuple[Path, dict],
 ):
     db, room = room_db
     _append_user(db, event_id="user-1", text="Report.")
@@ -791,7 +807,7 @@ def test_malformed_log_and_task_reconstruction_fail_closed(
         )
 
     malformed = {
-        "identity": HostedTaskIdentity(
+        "identity": driver.TaskIdentity(
             room_id=task.identity.room_id,
             task_id="dtask:wrong",
             thread_id=task.identity.thread_id,
@@ -809,3 +825,91 @@ def test_malformed_log_and_task_reconstruction_fail_closed(
             malformed,
             local_profiles=LOCAL_PROFILES,
         )
+
+
+def test_round_zero_plenary_reconstructs_every_member_turn_id(
+    plenary_room_db: tuple[Path, dict],
+):
+    """Round 0 of a 16-seat plenary seats member indexes 0..15: every planned turn id — p6 and
+    p15 included, the seats that wedged room CHATTING BY THE HEAT SINK #1 — must reconstruct
+    deterministically for publication after a restart."""
+    db, room = plenary_room_db
+    user = _append_user(db, event_id="user-1", text="@all plenary round.")
+    assert int(user["seq"]) == 1
+
+    tasks = []
+    for _ in range(discussion.MAX_DISCUSSION_MEMBERS):
+        task = _next_task(room, db, local_profiles=PLENARY_PROFILES)
+        tasks.append(task)
+        deferred = discussion.plan_publication(
+            room,
+            _events(db),
+            task,
+            status="deferred",
+            result={"reason": "member_unavailable"},
+            execution_generation=1,
+            local_profiles=PLENARY_PROFILES,
+        )
+        _append_publication(db, deferred)
+
+    # Round 0 seats everyone in roster order, one waiting turn at a time.
+    assert [task.member_index for task in tasks] == list(range(discussion.MAX_DISCUSSION_MEMBERS))
+    assert [task.member.profile for task in tasks] == list(PLENARY_PROFILES)
+    assert all(task.round_index == 0 for task in tasks)
+
+    for index, task in enumerate(tasks):
+        # Planning writes the seat plainly after the 'p': two digits from seat 10 on.
+        assert task.identity.turn_id.startswith(f"d{user['seq']}.r0.p{index}.s{user['seq']}.m")
+        assert driver.admit_task(
+            db, task.identity, payload=task.payload, clock=time.time)["status"] == "queued"
+        reconstructed = discussion.reconstruct_task_plan(
+            room,
+            _events(db),
+            driver.get_task(db, task.identity),
+            local_profiles=PLENARY_PROFILES,
+        )
+        assert reconstructed.identity == task.identity
+        assert dict(reconstructed.payload) == dict(task.payload)
+        assert reconstructed == task
+
+    # The seats that previously wedged the room: position >= 6.
+    assert ".p6." in tasks[6].identity.turn_id
+    assert ".p15." in tasks[15].identity.turn_id
+
+
+def test_two_digit_position_turn_id_reconstructs_after_restart(
+    room_db: tuple[Path, dict],
+):
+    """Direct regression for the incident turn id: an identity planned at seat 6
+    ('d10.r0.p6.s20.m<digest>') must reconstruct; before the coordinate was widened to the
+    16-member plenary canon it raised 'turn_id is not a Discussion coordinate' and wedged the
+    room's terminal publication path."""
+    db, room = room_db
+    for index in range(9):  # occupy seqs 1..9 so the discussion user event lands at seq 10
+        _append_user(db, event_id=f"filler-{index}", text=f"Filler {index}.", thread_id=f"thread-{index}")
+    _append_user(db, event_id="user-10", text="Report.", thread_id="thread-1")
+
+    validated_room = discussion.validate_room(room, local_profiles=LOCAL_PROFILES)
+    discussion_event = next(
+        event for event in discussion._validated_events(_events(db), room=validated_room)
+        if event.event_id == "user-10")
+    assert int(discussion_event.seq) == 10
+    member = validated_room.members[0]
+    plan = discussion._make_task_plan(
+        room=validated_room,
+        discussion_event=discussion_event,
+        member=member,
+        member_index=6,
+        round_index=0,
+        seen_through_seq=20,
+        prompt="Report from seat 6.")
+    assert plan.identity.turn_id == f"d10.r0.p6.s20.m{discussion._member_digest(member)}"
+
+    driver.admit_task(db, plan.identity, payload=plan.payload, clock=time.time)
+    reconstructed = discussion.reconstruct_task_plan(
+        room,
+        _events(db),
+        driver.get_task(db, plan.identity),
+        local_profiles=LOCAL_PROFILES,
+    )
+    assert reconstructed == plan

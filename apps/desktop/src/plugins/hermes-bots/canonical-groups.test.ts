@@ -16,7 +16,7 @@ vi.mock('@hermes/plugin-sdk', async () => {
 
 import { groupAdvertisedMethods, groupExecutionMode, offersGroupMethod } from './canonical-group-capabilities'
 import { CANONICAL_GROUP_CAPABILITIES, STANDALONE_GROUP_CAPABILITIES } from './canonical-group-contract-test-utils'
-import { actCanonicalGroup, canonicalGroupRequest, createCanonicalGroup, discoverCanonicalGroups } from './canonical-groups'
+import { actCanonicalGroup, canonicalGroupRequest, createCanonicalGroup, discoverCanonicalGroups, updateCanonicalGroupMembers } from './canonical-groups'
 import type { CanonicalPendingAction } from './canonical-groups'
 
 beforeEach(() => {
@@ -103,7 +103,7 @@ it('creates only same-authority rosters and dispatches exact advertised attempt 
   // Only a choice the gateway offered, and Allow once only for what canonicalApprovalPreview finds
   // reviewable (canonical-group-approval.test.ts has each case).
   const approval = { kind: 'approval', ...identity, request_id: 'request:original' }
-  // What approval/gate.py request_tool_approval() sends for a plugin `approve` directive.
+  // What tools/approval.py request_tool_approval() sends for a plugin `approve` directive.
   const plugin = { command: '<terminal> (plugin approval rule)', description: 'Approve running pwd' }
 
   const refused: Array<[CanonicalPendingAction, 'once' | 'deny']> = [
@@ -123,6 +123,25 @@ it('creates only same-authority rosters and dispatches exact advertised attempt 
   expect(host.requestProfile).toHaveBeenCalledTimes(count + 2)
 
   expect(host.request).not.toHaveBeenCalled()
+})
+
+it('seats the fork plenary canon up to 16 members and refuses seat 17', async () => {
+  const route = { connectionId: 'source-a', profile: 'default' }
+
+  const seat = (count: number) => Array.from({ length: count }, (_: undefined, index: number) =>
+    ({ name: `bot-${index}`, handle: `bot-${index}`, connectionId: 'source-a', display_name: `Bot ${index}` }))
+
+  host.requestProfile.mockImplementation(async (_route, method, params) => method === 'groups.create'
+    ? { room: { room_id: params.room_id, name: params.name, members: params.members } } : { accepted: true })
+
+  const { room } = await createCanonicalGroup(route, 'Plenary', seat(16))
+  expect(room.members).toHaveLength(16)
+
+  await expect(createCanonicalGroup(route, 'Plenary', seat(17)))
+    .rejects.toThrow('A group chat hosted on this gateway needs between 2 and 16 different bots on this connection')
+  // The member-update check shares the same single cap source.
+  await expect(updateCanonicalGroupMembers({ ...route, roomId: 'room-plenary' }, seat(17)))
+    .rejects.toThrow('A canonical group needs between 2 and 16 members')
 })
 
 it('retries a lost create reply with the same room id, scoped to the exact create intent', async () => {
@@ -188,3 +207,7 @@ it('classifies both gateway surfaces by their driver and offers only the methods
   expect(offersGroupMethod(groupAdvertisedMethods({ driver: true }), 'groups.discard')).toBe(true)
   expect(offersGroupMethod(undefined, 'groups.discard')).toBe(false)
 })
+
+// Re-land 3c6605ab59: the probe/gate sites pass the SDK's native 4th timeoutMs argument
+// (see canonical-group-capabilities.ts; the gates suite pins the probe deadline there).
+// The helper keeps upstream's 3-arg arity.

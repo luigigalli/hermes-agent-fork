@@ -2,6 +2,7 @@ import { host, randomUuid } from '@hermes/plugin-sdk'
 
 import { canonicalApprovalPreview } from './canonical-group-approval'
 import type { CanonicalGroupMessages } from './canonical-group-locales'
+import { GROUP_CHAT_MAX_MEMBERS } from './group-member-cap'
 import type { GroupMember } from './types'
 
 export interface CanonicalGroupRoute {
@@ -29,6 +30,11 @@ export interface CanonicalRoomContext {
   routing?: 'auto' | 'everyone' | 'lead'
   lead_member_id?: string
 }
+
+/** The seat cap in one place: the fork plenary canon every seat-counting surface reads
+ *  (group-member-cap.ts, 16). One import away from `group-chat`'s `atom` so this module's
+ *  import graph stays clean for sdk-mocked tests. */
+const CANONICAL_GROUP_MEMBER_CAP = GROUP_CHAT_MAX_MEMBERS
 
 /** The backend's cap on shared notes (UTF-8 bytes after trimming; `validate_context`). */
 export const MAX_ROOM_NOTES_BYTES = 4096
@@ -62,6 +68,11 @@ function requireRoute(route: CanonicalGroupRoute): void {
   }
 }
 
+/** Gateway RPC for a canonical group. Re-land of 3c6605ab59 on the v0.23.2 architecture: the
+ * upstream sdk requestProfile (sdk/profile-request.ts) accepts a native 4th timeoutMs argument;
+ * the 8s deadline is passed explicitly by the probe/gate sites (canonical-group-capabilities.ts)
+ * covering the proven wedge class (kanban t_5405440d); non-probe flows keep upstream's
+ * 3-argument arity so its exact-arity test contracts stay intact. */
 export async function canonicalGroupRequest<T>(
   route: CanonicalGroupRoute,
   method: string,
@@ -243,7 +254,7 @@ export function canonicalGroupRoster(
   members: GroupMember[],
   peer?: (member: GroupMember) => CanonicalPeerPin | undefined
 ): { roster: CanonicalRoomMember[]; peers: CanonicalPeerSeat[] } | { problem: CanonicalRosterProblem } {
-  if (members.length < 2 || members.length > 6) {
+  if (members.length < 2 || members.length > CANONICAL_GROUP_MEMBER_CAP) {
     return { problem: 'groupSize' }
   }
 
@@ -374,7 +385,7 @@ export async function createCanonicalGroup(
   const checked = canonicalGroupRoster(route, members)
 
   if ('problem' in checked) {
-    throw Object.assign(new Error('A group chat hosted on this gateway needs two to six different bots on this connection'),
+    throw Object.assign(new Error(`A group chat hosted on this gateway needs between 2 and ${CANONICAL_GROUP_MEMBER_CAP} different bots on this connection`),
       { canonicalGroupProblem: checked.problem })
   }
 
@@ -384,11 +395,41 @@ export async function createCanonicalGroup(
   return { binding: { ...route, roomId: room.room_id }, room }
 }
 
+/** Replace one live canonical room's seat list (re-land ef9cf25e04 su architettura v0.23.2:
+ * the fleet's picker canon counts seats on GROUP_CHAT_MAX_MEMBERS; the gateway's own roster
+ * rule stays the server-side enforcement and every removed seat keeps its committed history).
+ * Same-connection seats only (no peer pinning on a seat swap); rejections ride
+ * canonicalGroupRoster. */
+export async function updateCanonicalGroupMembers(
+  binding: CanonicalGroupBinding,
+  members: GroupMember[]
+): Promise<CanonicalRoom> {
+  requireRoute(binding)
+
+  if (members.length < 2 || members.length > CANONICAL_GROUP_MEMBER_CAP) {
+    throw new Error(`A canonical group needs between 2 and ${CANONICAL_GROUP_MEMBER_CAP} members`)
+  }
+
+  const checked = canonicalGroupRoster(binding, members)
+
+  if ('problem' in checked) {
+    throw new Error(checked.problem)
+  }
+
+  const { room } = await canonicalGroupRequest<{ room: CanonicalRoom }>(binding, 'groups.update_members', {
+    room_id: binding.roomId,
+    event_id: randomUuid(),
+    members: checked.roster
+  })
+
+  return room
+}
+
 interface CreateErrorLabels {
   createRefused: string
   createUncertain: string
   createEnded: string
-  createGroupSize: string
+  createGroupSize: (max: number) => string
   createOtherConnection: string
   createDuplicateMember: string
 }
@@ -415,7 +456,8 @@ export function canonicalGroupCreateError(error: unknown, labels: CreateErrorLab
   const problem = (error as { canonicalGroupProblem?: unknown } | null)?.canonicalGroupProblem
 
   const problems: Record<CanonicalRosterProblem, string> = {
-    groupSize: labels.createGroupSize, otherConnection: labels.createOtherConnection, duplicateMember: labels.createDuplicateMember
+    groupSize: labels.createGroupSize(GROUP_CHAT_MAX_MEMBERS),
+    otherConnection: labels.createOtherConnection, duplicateMember: labels.createDuplicateMember
   }
 
   if (typeof problem === 'string' && Object.hasOwn(problems, problem)) {

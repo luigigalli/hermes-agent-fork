@@ -12,16 +12,15 @@
 import { atom, host, randomUuid } from '@hermes/plugin-sdk'
 
 import { $botMeta, $lastRoster, botRosterKey } from './data'
-import { durableGroupChatRoom } from './group-chat-record'
 import type { GroupEngine } from './group-engine'
 import { gatewayGroupEngine, gatewayGroupIdentityConflicts, stickyGroupEngine } from './group-engine'
+import { GROUP_CHAT_MAX_MEMBERS } from './group-member-cap'
 import { groupMemberReferencesConnection, markOrphanedGroupMemberDescriptor } from './hygiene'
 import { displayName } from './labels'
 import { botRosterMeta } from './routing'
 import { getPluginCtx } from './shared'
 import type {
   Attachment,
-  DurableGroupChat,
   GroupChat,
   GroupHold,
   GroupMember,
@@ -926,15 +925,43 @@ export function mergeRemoteGroupChatSnapshotIntoRooms(
 }
 
 export function durableGroupChatRooms(all: Record<string, GroupChat> = $groupChats.get()) {
-  const durable: Record<string, DurableGroupChat> = {}
+  const durable: Record<string, GroupChat> = {}
 
   for (const [name, room] of Object.entries(all || {})) {
+    if (!room || !Array.isArray(room.log)) {
+      continue
+    }
+
     // Disband tombstones are runtime-only coordination state (they hold the
     // epoch bump for an in-flight drive). Persisting one would resurrect the
     // room as an empty record on the next load AND keep its name "taken" for
-    // same-name recreates.
-    if (room && Array.isArray(room.log) && !room.tombstone) {
-      durable[name] = durableGroupChatRoom(room)
+    // same-name recreates. Mirrors updateGroupChat's inline durable map.
+    if (room.tombstone) {
+      continue
+    }
+
+    durable[name] = {
+      log: room.log,
+      holdDetection: room.holdDetection !== false,
+      heldMessages: room.heldMessages || {},
+      watermarks: room.watermarks || {},
+      sessions: room.sessions || {},
+      stranded: room.stranded || {},
+      externalCursors: room.externalCursors || {},
+      members: Array.isArray(room.members) ? room.members : [],
+      // Immutable room identity: without this, a room merged in via the
+      // remote-sync path (the only caller of this function) loses its
+      // roomId on the next cold hydrate and falls back to legacy
+      // name-keyed identity — same field updateGroupChat's inline map
+      // already carries.
+      roomId: typeof room.roomId === 'string' && room.roomId ? room.roomId : null,
+      ...stickyGroupEngine(room),
+      image: room.image || null,
+      rosterOrder: room.rosterOrder,
+      pinned: room.pinned,
+      // Sidebar filing (user-sections) is room-local; keep it across sync.
+      sectionId: room.sectionId ?? null,
+      syncRevision: Math.max(0, Number(room.syncRevision || 0))
     }
   }
 
@@ -953,6 +980,8 @@ export function persistGroupChatRooms(all: Record<string, GroupChat> = $groupCha
 
 /** Register-removed sweep: annotate (not delete) every persisted group-chat
  *  member owned by the deleted connection, in the atom AND plugin storage.
+ *  Writes ride updateGroupChat so the durable record keeps its full shape
+ *  (sessionOwners, holds — durableGroupChatRooms would drop them).
  *  Returns whether anything changed. */
 export function sweepGroupChatMembersForRemovedConnection(connectionId: string) {
   const id = String(connectionId || '').trim()
@@ -1437,7 +1466,7 @@ export const GROUP_CHAT_LOG_RETAIN = GROUP_CHAT_HISTORY_LIMIT * 2
 // ordinary traffic never hits it and a room of back-to-back pastes stays
 // well under a tenth of the quota.
 export const GROUP_CHAT_LOG_RETAIN_CHARS = GROUP_CHAT_HISTORY_CHARS * 8
-export const GROUP_CHAT_MAX_MEMBERS = 6
+export { GROUP_CHAT_MAX_MEMBERS } from './group-member-cap'
 
 /** Transcript form of a room speaker's identity. Friendly identity wins:
  *  a Bot Mode title or a core profile display_name (e.g. default renamed to
@@ -1615,7 +1644,57 @@ export function updateGroupChat(
   all[group] = next
   $groupChats.set(all)
 
-  void persistGroupChatRooms(all)
+  try {
+    const durable: Record<string, GroupChat> = {}
+
+    for (const [name, room] of Object.entries(all)) {
+      // Disband tombstones are runtime-only coordination state (they hold the
+      // epoch bump for an in-flight drive). Persisting one would resurrect
+      // the room as an empty record on the next load AND keep its name
+      // "taken" for same-name recreates.
+      if (room.tombstone) {
+        continue
+      }
+
+      durable[name] = {
+        log: room.log,
+        holdDetection: room.holdDetection !== false,
+        heldMessages: room.heldMessages || {},
+        watermarks: room.watermarks,
+        sessions: room.sessions || {},
+        sessionOwners: room.sessionOwners || {},
+        // Timed-out turns awaiting a late reply — keyed by member, valued
+        // with the pre-turn message baseline. Survives reloads so finished
+        // work is still harvested after a window restart.
+        stranded: room.stranded || {},
+        // #93129: sticky per-member stop holds. Watermarks persist, so holds
+        // must too — otherwise a window restart silently releases a bot the
+        // user explicitly stopped.
+        holds: room.holds || {},
+        // #93813: per-member external-write reconcile cursors. Persisted so
+        // external posts aren't re-mirrored after a window restart.
+        externalCursors: room.externalCursors || {},
+        // Source-qualified member descriptors keep the room whole when the
+        // active connection changes and today's local members become remote.
+        members: Array.isArray(room.members) ? room.members : [],
+        // Immutable room identity: the member-session title for new rooms.
+        roomId: typeof room.roomId === 'string' && room.roomId ? room.roomId : null,
+        // A Desktop-driven room stays one across reloads (plugin.tsx hydration).
+        ...stickyGroupEngine(room),
+        // Room picture (small data URL, same normalization as bot avatars).
+        image: room.image || null,
+        rosterOrder: room.rosterOrder,
+        pinned: room.pinned,
+        // Sidebar filing (user-sections) is room-local; keep it durable.
+        sectionId: room.sectionId ?? null,
+        syncRevision: Math.max(0, Number(room.syncRevision || 0))
+      }
+    }
+
+    Promise.resolve(getPluginCtx()?.storage?.set?.('group-chats', durable)).catch(() => undefined)
+  } catch {
+    /* storage unavailable — room survives for this window only */
+  }
 
   if (sync) {
     scheduleGroupChatServerSync(all, {

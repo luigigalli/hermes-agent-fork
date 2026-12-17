@@ -2,6 +2,7 @@ import { expect, it } from 'vitest'
 
 import { CANONICAL_GROUP_LOCALES } from './canonical-group-locales'
 import { CROSS_GATEWAY_GROUP_LOCALES } from './cross-gateway-locales'
+import { GROUP_CHAT_MAX_MEMBERS } from './group-member-cap'
 import { BOTS_LOCALES } from './i18n'
 
 it.each([
@@ -10,6 +11,7 @@ it.each([
   ['zh-hant', '機器人']
 ] as const)('keeps translated bot terms joined to surrounding text in %s', (locale, term) => {
   for (const [key, text] of Object.entries(CANONICAL_GROUP_LOCALES[locale])) {
+    if (typeof text !== 'string') {continue}
     expect(text, `${locale}.${key}`).not.toMatch(new RegExp(`\\s${term}|${term}\\s`))
   }
 })
@@ -54,6 +56,7 @@ it.each(['peerJoinUnconfirmed', 'disbandMemberHomeUnknown', 'peerStartWithoutRet
     expect(text).toContain('Sie')
   }
 )
+
 const bannedTerms = {
   en: /\brooms?\b|gateway[- ]groups?|group driver|canonical|hosted room|RoomLink/iu,
   ja: /ルーム|部屋|ゲートウェイ(?:の)?グループ|グループの実行機能|正規の(?:グループ|チャット)|ホスト型/iu,
@@ -134,6 +137,7 @@ it.each([
   ['es', /alojado en esta pasarela/]
 ] as const)('limits gateway hosting restrictions to that gateway in %s', (locale, qualifier) => {
   for (const key of ['createGroupSize', 'createOtherConnection', 'createDuplicateMember', 'legacyRoomElsewhere', 'legacyRoomBlocked'] as const) {
-    expect(CANONICAL_GROUP_LOCALES[locale][key], key).toMatch(qualifier)
+    const wording = CANONICAL_GROUP_LOCALES[locale][key]
+    expect(typeof wording === 'function' ? wording(GROUP_CHAT_MAX_MEMBERS) : wording, key).toMatch(qualifier)
   }
 })

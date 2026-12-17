@@ -10,6 +10,7 @@ import type {
   CanonicalGroupBinding, CanonicalGroupRoute, CanonicalRoom, CanonicalRoomMember, GroupCreationIntent
 } from './canonical-groups'
 import { uniqueGroupChatName } from './group-chat'
+import { GROUP_CHAT_MAX_MEMBERS } from './group-member-cap'
 import { liveGroupChatNames } from './group-membership'
 import { resolveBotConnectionRoute } from './routing'
 import type { GroupMember, ProfileRoute, RosterRow } from './types'
@@ -269,7 +270,7 @@ export async function createGroupAcrossConnections(
   })
 
   if ('problem' in checked) {
-    throw Object.assign(new Error('A gateway group needs two to six unique members its gateway can seat'),
+    throw Object.assign(new Error(`A gateway group needs between 2 and ${GROUP_CHAT_MAX_MEMBERS} unique members its gateway can seat`),
       { canonicalGroupProblem: checked.problem })
   }
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field
 
 from .base import JsonValue, Params, Result, WireEnum
 from .common import OkResult, OpenModel, ProfileParams
@@ -213,6 +213,22 @@ class GroupsCreateResult(Result):
 
 method("groups.create", params=GroupsCreateParams, result=GroupsCreateResult,
        doc="Create a hosted room idempotently; authority is this gateway's stable install identity.")
+
+
+class GroupsUpdateMembersParams(RoomParams):
+    event_id: str
+    members: list[RoomMemberInput]
+    # Ignored: authority is always this gateway's install identity (a client cannot spoof it).
+    authority_gateway_id: str | None = None
+
+
+class GroupsUpdateMembersResult(Result):
+    room: Room
+
+
+method("groups.update_members", params=GroupsUpdateMembersParams, result=GroupsUpdateMembersResult,
+       doc="Replace one live hosted room's member roster atomically with its replay event; removed "
+           "seats keep validating the history they authored.")
 
 
 class GroupsStateParams(RoomParams):
@@ -590,7 +606,7 @@ method("groups.peer.register", params=GroupsPeerRegisterParams, result=GroupsPee
 
 
 class RelayAgentRow(Params):
-    """A roster row the Desktop pushes (``bots/relay.py::_normalize_roster_row``); invalid
+    """A roster row the Desktop pushes (``tools/bot_relay.py::_normalize_roster_row``); invalid
     rows are dropped server-side, so the shape stays open."""
 
     profile: str | None = None
@@ -620,7 +636,7 @@ class BotRelayOutboxDrainParams(ProfileParams):
 
 
 class RelayEnvelope(OpenModel):
-    """``bots/relay.py::enqueue_envelope``."""
+    """``tools/bot_relay.py::enqueue_envelope``."""
 
     id: str
     created_at: int | float
@@ -643,7 +659,6 @@ method("bot_relay.outbox.drain", params=BotRelayOutboxDrainParams, result=BotRel
 class BotRelayDeliverParams(Params):
     """``profile`` here is the TARGET profile on this gateway (also what the desktop route wrapper adds)."""
 
-    id: str
     profile: str
     message: str
     from_profile: str | None = None
@@ -652,34 +667,11 @@ class BotRelayDeliverParams(Params):
 
 
 class BotRelayDeliverResult(Result):
-    """A delivery's receipt from the target profile's authority (``gateway/session_bot.py``), the same
-    on the canonical door and across this relay bridge. It names its admission, unless ``refused``: a
-    terminal ``failed`` receipt for a delivery that was never admitted (refused by the FIFO, or settled
-    as not sent), which the relay settles as the sender's answer."""
-
-    status: str
-    delivery_id: str
-    profile_home: str
-    session_id: str
-    admission_id: str | None = None
-    refused: Literal[True] | None = None
-    message: str
-    reply: str | None = None
-    retry_admission_id: str | None = None
-    error: str | None = None
-    reason: str | None = None
-    # The target Bot Chat's live state at answer time (``gateway/session_bot_state.py``); never stored.
-    target_state: Literal['idle', 'working', 'waiting_approval', 'waiting_clarify', 'paused'] | None = None
-
-    @model_validator(mode='after')
-    def _admitted_or_refused(self):
-        if (self.admission_id is None) != (self.refused is True) or (self.refused and self.status != 'failed'):
-            raise ValueError('a deliver result names its admission, or is a refused failed receipt without one')
-        return self
+    reply: str
 
 
 method("bot_relay.deliver", params=BotRelayDeliverParams, result=BotRelayDeliverResult,
-       doc="Forward an identified DM to the target profile's authority and return its delivery receipt.")
+       doc="Deliver a relayed DM into a Bot Chat on this gateway and return the one-turn reply (blocking).")
 
 
 class BotRelayReplyParams(ProfileParams):
@@ -691,46 +683,6 @@ class BotRelayReplyParams(ProfileParams):
 
 method("bot_relay.reply", params=BotRelayReplyParams, result=OkResult,
        doc="Write a relayed reply and/or typed error for an envelope so the sender-side waiter resolves.")
-
-
-# ── teammate deliveries a bot is waiting on ───────────────────────────────────────────────────
-
-
-class BotDeliveryListParams(ProfileParams):
-    """``profile`` is the SENDER bot; it routes the call to that profile's connection."""
-
-
-class BotDeliveryState(WireEnum):
-    queued = "queued"
-    claimed = "claimed"
-    working = "working"
-    waiting_on_you = "waiting_on_you"
-    failed = "failed"
-
-
-class BotDeliveryRow(Result):
-    """``bots/delivery_status.py::list_sender_deliveries``. ``since`` is the receipt's last
-    write (epoch seconds); ``waiting_on`` is set for ``waiting_on_you``, ``reason`` (+ ``error``)
-    for ``failed`` — ``unknown_outcome`` means the target may have acted: never resend it."""
-
-    delivery_id: str
-    target: str
-    target_handle: str
-    state: BotDeliveryState
-    since: float
-    preview: str
-    waiting_on: str | None = None
-    reason: str | None = None
-    error: str | None = None
-
-
-class BotDeliveryListResult(Result):
-    sender: str
-    deliveries: list[BotDeliveryRow]
-
-
-method("bot_delivery.list", params=BotDeliveryListParams, result=BotDeliveryListResult,
-       doc="Read-only: this bot's unsettled message_agent deliveries to local teammates, newest first.")
 
 
 __all__ = [

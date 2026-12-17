@@ -83,6 +83,7 @@ async function createWithMini({ rows, onCreated }: Awaited<ReturnType<typeof ope
 it('seats a named profile from another computer on that gateway, pinned to that profile', async () => {
   const coder = { ...MINI, room_link: { ...MINI.room_link, profile: 'coder', catalog: { ...MINI.room_link.catalog,
     execution_policy: { ...MINI.room_link.catalog.execution_policy, target_profile: 'coder' } } } }
+
   gateways(undefined, (method, params) => method === 'groups.capabilities' && params.profile === 'coder' ? coder
     : method === 'groups.peer.invite' ? { ...peerInvitation('grant-for-coder'), target_profile: 'coder', catalog: coder.room_link.catalog }
       : mini()(method, params))
@@ -434,10 +435,10 @@ it('describes one membership storage for every selection', async () => {
   const dialog = await openDialog()
   fireEvent.click(box(dialog.rows[0]))
   fireEvent.click(box(dialog.rows[1]))
-  expect(screen.getByText('Pick 2–6 bots. Membership is saved with this group chat on its computer.')).toBeTruthy()
+  expect(screen.getByText('Pick 2–16 bots. Membership is saved with this group chat on its computer.')).toBeTruthy()
   fireEvent.click(box(dialog.rows[1]))
   fireEvent.click(box(dialog.baseElement.querySelector('[data-bot-face="coder"]')!))
-  expect(screen.getByText('Pick 2–6 bots. Membership is saved with this group chat on its computer.')).toBeTruthy()
+  expect(screen.getByText('Pick 2–16 bots. Membership is saved with this group chat on its computer.')).toBeTruthy()
 })
 
 

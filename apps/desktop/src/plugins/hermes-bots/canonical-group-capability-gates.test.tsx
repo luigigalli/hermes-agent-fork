@@ -15,6 +15,7 @@ import { $groupChats, $groupChatWorkspace, updateGroupChat } from './group-chat'
 import type * as GroupChatModule from './group-chat'
 import type * as GroupChatParts from './group-chat-parts'
 import { GroupChatWorkspace } from './group-chat-view'
+import { GROUP_CHAT_MAX_MEMBERS } from './group-member-cap'
 import { botsText } from './i18n'
 import { translateBots } from './i18n-test-helper'
 import { renderRosterToolbar } from './roster-pane-toolbar'
@@ -451,7 +452,7 @@ function classicRoom(group: string, members: RosterRow[], room: Record<string, u
 it.each([
   ['Bots that can form a gateway group here', roster, 'legacyRoom', '', true],
   ['Bots on another connection', mini, 'legacyRoomElsewhere', 'Bots on other connections: Mini', false],
-  ['Bots here that cannot form a gateway group as they are', [roster[0]], 'legacyRoomBlocked', CANONICAL_GROUP_LOCALES.en.createGroupSize, false]
+  ['Bots here that cannot form a gateway group as they are', [roster[0]], 'legacyRoomBlocked', CANONICAL_GROUP_LOCALES.en.createGroupSize(GROUP_CHAT_MAX_MEMBERS), false]
 ] as const)('keeps a classic room with %s on the gate and says what to do', async (_case, members, message, problem, start) => {
   classicRoom('Classic', [...members])
   await act(async () => { render(<GroupChatWorkspace group="Classic" members={[...members]} />) })
